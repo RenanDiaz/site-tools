@@ -29,6 +29,19 @@ export interface DrawAnnotation {
   lineWidth: number;
 }
 
+// A straight segment from (x, y) to (x + dx, y + dy). Stored as a start point
+// plus offset so moving it only touches x/y, like every other annotation.
+export interface LineAnnotation {
+  id: string;
+  type: "line";
+  x: number;
+  y: number;
+  dx: number;
+  dy: number;
+  color: string;
+  lineWidth: number;
+}
+
 export interface HighlightAnnotation {
   id: string;
   type: "highlight";
@@ -139,6 +152,7 @@ export interface ImageAnnotation {
 export type Annotation =
   | TextAnnotation
   | DrawAnnotation
+  | LineAnnotation
   | HighlightAnnotation
   | ShapeAnnotation
   | ImageAnnotation

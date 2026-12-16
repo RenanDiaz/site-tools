@@ -45,6 +45,7 @@ type Tool =
   | "text"
   | "edittext"
   | "draw"
+  | "line"
   | "rect"
   | "ellipse"
   | "highlight"
@@ -58,6 +59,7 @@ const TOOL_LABELS: Record<Tool, string> = {
   text: "Text",
   edittext: "Edit text",
   draw: "Draw",
+  line: "Line",
   rect: "Rectangle",
   ellipse: "Circle",
   highlight: "Highlight",
@@ -135,6 +137,7 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
   // In-progress freehand path / highlight rectangle (page-space points)
   const [draftPoints, setDraftPoints] = useState<Point[] | null>(null);
   const [draftRect, setDraftRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [draftLine, setDraftLine] = useState<{ x: number; y: number; dx: number; dy: number } | null>(null);
   const drawingRef = useRef<boolean>(false);
   const rectStart = useRef<Point | null>(null);
 
@@ -482,6 +485,12 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
       setDraftPoints([p]);
       return;
     }
+    if (tool === "line") {
+      drawingRef.current = true;
+      (e.target as Element).setPointerCapture?.(e.pointerId);
+      setDraftLine({ x: p.x, y: p.y, dx: 0, dy: 0 });
+      return;
+    }
     if (BOX_TOOLS.includes(tool)) {
       drawingRef.current = true;
       (e.target as Element).setPointerCapture?.(e.pointerId);
@@ -519,6 +528,22 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
     if (tool === "draw" && drawingRef.current) {
       const p = toPoint(e.clientX, e.clientY);
       setDraftPoints((prev) => (prev ? [...prev, p] : [p]));
+    } else if (tool === "line" && drawingRef.current) {
+      const p = toPoint(e.clientX, e.clientY);
+      setDraftLine((prev) => {
+        if (!prev) return prev;
+        let dx = p.x - prev.x;
+        let dy = p.y - prev.y;
+        // Shift snaps to the nearest 45° so horizontal, vertical and diagonal
+        // lines come out exact.
+        if (e.shiftKey) {
+          const len = Math.hypot(dx, dy);
+          const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+          dx = len * Math.cos(angle);
+          dy = len * Math.sin(angle);
+        }
+        return { ...prev, dx, dy };
+      });
     } else if (BOX_TOOLS.includes(tool) && drawingRef.current && rectStart.current) {
       const p = toPoint(e.clientX, e.clientY);
       const s = rectStart.current;
@@ -542,6 +567,15 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
         ]);
       }
       setDraftPoints(null);
+    } else if (tool === "line" && drawingRef.current) {
+      drawingRef.current = false;
+      // Ignore clicks without a real drag.
+      if (draftLine && Math.hypot(draftLine.dx, draftLine.dy) > 2) {
+        const id = crypto.randomUUID();
+        setAnnotations((prev) => [...prev, { id, type: "line", ...draftLine, color, lineWidth }]);
+        setSelectedId(id);
+      }
+      setDraftLine(null);
     } else if (BOX_TOOLS.includes(tool) && drawingRef.current) {
       drawingRef.current = false;
       if (draftRect && draftRect.w > 2 && draftRect.h > 2) {
@@ -694,7 +728,7 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
             </Button>
           </ButtonGroup>
           <ButtonGroup size="sm">
-            {(["select", "text", "edittext", "draw", "rect", "ellipse", "highlight"] as Tool[]).map(
+            {(["select", "text", "edittext", "draw", "line", "rect", "ellipse", "highlight"] as Tool[]).map(
               (t) => (
                 <Button
                   key={t}
@@ -727,7 +761,7 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
             />
           </Label>
           <Label className="mb-0 d-flex align-items-center gap-1">
-            <span className="text-muted small">Line</span>
+            <span className="text-muted small">Width</span>
             <Input
               type="number"
               min={1}
@@ -737,7 +771,10 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
                 setLineWidth(Number(e.target.value));
                 if (
                   selected &&
-                  (selected.type === "draw" || selected.type === "rect" || selected.type === "ellipse")
+                  (selected.type === "draw" ||
+                    selected.type === "line" ||
+                    selected.type === "rect" ||
+                    selected.type === "ellipse")
                 ) {
                   updateAnnotation(selected.id, { lineWidth: Number(e.target.value) } as Partial<Annotation>);
                 }
@@ -1118,6 +1155,30 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
                       style={vectorEvents}
                       onPointerDown={(e) => beginDrag(e, a)}
                     />
+                  ) : a.type === "line" ? (
+                    <g style={vectorEvents} onPointerDown={(e) => beginDrag(e, a)}>
+                      <line
+                        x1={a.x * scale}
+                        y1={a.y * scale}
+                        x2={(a.x + a.dx) * scale}
+                        y2={(a.y + a.dy) * scale}
+                        stroke={a.color}
+                        strokeWidth={a.lineWidth * scale}
+                        strokeLinecap="round"
+                        strokeDasharray={isSel ? `${6 * scale} ${4 * scale}` : undefined}
+                      />
+                      {/* Invisible wider stroke so thin lines are easy to grab. */}
+                      <line
+                        x1={a.x * scale}
+                        y1={a.y * scale}
+                        x2={(a.x + a.dx) * scale}
+                        y2={(a.y + a.dy) * scale}
+                        stroke="transparent"
+                        strokeWidth={Math.max(12, a.lineWidth * scale + 8)}
+                        strokeLinecap="round"
+                        style={{ cursor: tool === "select" ? "move" : undefined }}
+                      />
+                    </g>
                   ) : a.type === "rect" ? (
                     <rect
                       x={a.x * scale}
@@ -1186,6 +1247,17 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
                     strokeWidth={lineWidth * scale}
                   />
                 ))}
+              {draftLine && (
+                <line
+                  x1={draftLine.x * scale}
+                  y1={draftLine.y * scale}
+                  x2={(draftLine.x + draftLine.dx) * scale}
+                  y2={(draftLine.y + draftLine.dy) * scale}
+                  stroke={color}
+                  strokeWidth={lineWidth * scale}
+                  strokeLinecap="round"
+                />
+              )}
               {draftPoints && draftPoints.length > 1 && (
                 <polyline
                   points={draftPoints.map((p) => `${p.x * scale},${p.y * scale}`).join(" ")}
