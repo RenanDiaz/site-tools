@@ -1,6 +1,6 @@
 import type { FC } from "react";
 import { useCallback, useRef, useState } from "react";
-import { PDFDocument, StandardFonts, degrees, rgb } from "pdf-lib";
+import { LineCapStyle, PDFDocument, StandardFonts, degrees, rgb } from "pdf-lib";
 import type { PDFFont, PDFImage, PDFPage } from "pdf-lib";
 import * as pdfjsLib from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
@@ -446,6 +446,16 @@ export const PDFEditor: FC = () => {
           color: rgb(r, g, b),
         });
       }
+    } else if (ann.type === "line") {
+      const { r, g, b } = hexToRgb01(ann.color);
+      page.drawLine({
+        start: { x: ann.x, y: height - ann.y },
+        end: { x: ann.x + ann.dx, y: height - ann.y - ann.dy },
+        thickness: ann.lineWidth,
+        color: rgb(r, g, b),
+        // Matches the round caps of the on-screen preview.
+        lineCap: LineCapStyle.Round,
+      });
     } else if (ann.type === "rect") {
       const { r, g, b } = hexToRgb01(ann.color);
       page.drawRectangle({
