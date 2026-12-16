@@ -35,6 +35,9 @@ const MAX_ZOOM = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
 // paying for a full re-render; the stretched bitmap stands in meanwhile.
 const RERENDER_DELAY_MS = 120;
 
+// Undo steps kept per annotator session.
+const HISTORY_LIMIT = 200;
+
 const clampZoom = (z: number) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
 
 type Tool =
@@ -84,7 +87,18 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
   const surfaceRef = useRef<HTMLDivElement>(null);
   const sigCanvasRef = useRef<HTMLCanvasElement>(null);
 
-  const [annotations, setAnnotations] = useState<Annotation[]>(initialAnnotations);
+  const [annotations, setAnnotationsState] = useState<Annotation[]>(initialAnnotations);
+  // Source of truth for the current list, updated synchronously so history
+  // snapshots never read a stale render.
+  const annotationsRef = useRef<Annotation[]>(initialAnnotations);
+
+  // Undo/redo: whole-list snapshots (annotations are immutable, so these are
+  // cheap). Consecutive changes sharing a coalesce key — typing in one field,
+  // one drag gesture, scrubbing a colour picker — collapse into one step.
+  const pastRef = useRef<Annotation[][]>([]);
+  const futureRef = useRef<Annotation[][]>([]);
+  const lastKeyRef = useRef<string | null>(null);
+  const [historySize, setHistorySize] = useState({ undo: 0, redo: 0 });
   const [tool, setTool] = useState<Tool>("select");
   const [color, setColor] = useState<string>("#ff0000");
   const [lineWidth, setLineWidth] = useState<number>(2);
@@ -125,11 +139,66 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
   const rectStart = useRef<Point | null>(null);
 
   // Drag state for moving an existing annotation in select mode
-  const dragRef = useRef<{ id: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
+  const dragRef = useRef<{
+    id: string;
+    key: string; // coalesce key: one drag gesture = one undo step
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const syncHistorySize = useCallback(() => {
+    setHistorySize({ undo: pastRef.current.length, redo: futureRef.current.length });
+  }, []);
+
+  // Every edit goes through here so it lands in the history. Pass a
+  // coalesceKey to merge with the previous change if that had the same key.
+  const setAnnotations = useCallback(
+    (updater: (prev: Annotation[]) => Annotation[], coalesceKey?: string) => {
+      const prev = annotationsRef.current;
+      const next = updater(prev);
+      if (next === prev) return;
+      if (!coalesceKey || coalesceKey !== lastKeyRef.current) {
+        pastRef.current.push(prev);
+        if (pastRef.current.length > HISTORY_LIMIT) pastRef.current.shift();
+        futureRef.current = [];
+        syncHistorySize();
+      }
+      lastKeyRef.current = coalesceKey ?? null;
+      annotationsRef.current = next;
+      setAnnotationsState(next);
+    },
+    [syncHistorySize]
+  );
+
+  const restore = useCallback(
+    (from: Annotation[][], to: Annotation[][]) => {
+      const snapshot = from.pop();
+      if (!snapshot) return;
+      to.push(annotationsRef.current);
+      lastKeyRef.current = null;
+      annotationsRef.current = snapshot;
+      setAnnotationsState(snapshot);
+      // Drop the selection if the selected annotation no longer exists.
+      setSelectedId((id) => (id && snapshot.some((a) => a.id === id) ? id : null));
+      dragRef.current = null;
+      syncHistorySize();
+    },
+    [syncHistorySize]
+  );
+
+  const undo = useCallback(() => restore(pastRef.current, futureRef.current), [restore]);
+  const redo = useCallback(() => restore(futureRef.current, pastRef.current), [restore]);
 
   useEffect(() => {
     if (isOpen) {
-      setAnnotations(initialAnnotations);
+      annotationsRef.current = initialAnnotations;
+      setAnnotationsState(initialAnnotations);
+      pastRef.current = [];
+      futureRef.current = [];
+      lastKeyRef.current = null;
+      setHistorySize({ undo: 0, redo: 0 });
       setSelectedId(null);
       setTool("select");
       setZoom(1);
@@ -305,8 +374,9 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
     };
   }, [isOpen]);
 
-  // Keyboard: Ctrl/Cmd + "+" / "-" / "0" while the annotator is open, unless
-  // the user is typing in a field.
+  // Keyboard: Ctrl/Cmd + "+" / "-" / "0" for zoom, Ctrl/Cmd + Z / Shift+Z / Y
+  // for undo/redo, while the annotator is open — unless the user is typing in
+  // a field, where the browser's own text undo applies.
   useEffect(() => {
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -324,11 +394,18 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
       } else if (e.key === "0") {
         e.preventDefault();
         applyZoom(1);
+      } else if (e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redo();
+        else undo();
+      } else if (e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        redo();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [isOpen, zoomStep, applyZoom]);
+  }, [isOpen, zoomStep, applyZoom, undo, redo]);
 
   // Convert a pointer event to page-space points.
   const toPoint = useCallback(
@@ -340,11 +417,17 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
     [scale]
   );
 
-  const updateAnnotation = useCallback((id: string, patch: Partial<Annotation>) => {
-    setAnnotations((prev) =>
-      prev.map((a) => (a.id === id ? ({ ...a, ...patch } as Annotation) : a))
-    );
-  }, []);
+  // By default, repeated edits to the same fields of the same annotation
+  // coalesce into one undo step; pass `null` to always record a new step.
+  const updateAnnotation = useCallback(
+    (id: string, patch: Partial<Annotation>, coalesceKey: string | null = `${id}:${Object.keys(patch).sort().join(",")}`) => {
+      setAnnotations(
+        (prev) => prev.map((a) => (a.id === id ? ({ ...a, ...patch } as Annotation) : a)),
+        coalesceKey ?? undefined
+      );
+    },
+    [setAnnotations]
+  );
 
   // Turn an existing run of page text into an editable replacement: cover box
   // and ink colour are sampled from the rendered page so the default looks like
@@ -378,14 +461,14 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
       setSelectedId(id);
       setTool("select");
     },
-    []
+    [setAnnotations]
   );
 
   const deleteSelected = useCallback(() => {
     if (!selectedId) return;
     setAnnotations((prev) => prev.filter((a) => a.id !== selectedId));
     setSelectedId(null);
-  }, [selectedId]);
+  }, [selectedId, setAnnotations]);
 
   // --- Surface pointer handlers (create new annotations) ---
 
@@ -489,7 +572,14 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
     setSelectedId(a.id);
     if (a.type === "draw") return; // freehand paths are not draggable
     (e.target as Element).setPointerCapture?.(e.pointerId);
-    dragRef.current = { id: a.id, startX: e.clientX, startY: e.clientY, origX: a.x, origY: a.y };
+    dragRef.current = {
+      id: a.id,
+      key: `drag:${crypto.randomUUID()}`,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: a.x,
+      origY: a.y,
+    };
   };
 
   const handleDragMove = (e: React.PointerEvent) => {
@@ -497,7 +587,7 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
     if (!d) return;
     const dx = (e.clientX - d.startX) / scale;
     const dy = (e.clientY - d.startY) / scale;
-    updateAnnotation(d.id, { x: d.origX + dx, y: d.origY + dy } as Partial<Annotation>);
+    updateAnnotation(d.id, { x: d.origX + dx, y: d.origY + dy } as Partial<Annotation>, d.key);
   };
 
   const endDrag = () => {
@@ -583,6 +673,26 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
       <ModalHeader toggle={onCancel}>Annotate — {pageLabel}</ModalHeader>
       <ModalBody>
         <div className="d-flex flex-wrap align-items-center gap-2 mb-3">
+          <ButtonGroup size="sm" aria-label="History">
+            <Button
+              color="outline-secondary"
+              onClick={undo}
+              disabled={historySize.undo === 0}
+              title="Undo (Ctrl Z)"
+              aria-label="Undo"
+            >
+              ↶
+            </Button>
+            <Button
+              color="outline-secondary"
+              onClick={redo}
+              disabled={historySize.redo === 0}
+              title="Redo (Ctrl Shift Z / Ctrl Y)"
+              aria-label="Redo"
+            >
+              ↷
+            </Button>
+          </ButtonGroup>
           <ButtonGroup size="sm">
             {(["select", "text", "edittext", "draw", "rect", "ellipse", "highlight"] as Tool[]).map(
               (t) => (
@@ -647,7 +757,7 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
               onChange={(e) => {
                 setFill(e.target.checked);
                 if (selected && (selected.type === "rect" || selected.type === "ellipse")) {
-                  updateAnnotation(selected.id, { fill: e.target.checked } as Partial<Annotation>);
+                  updateAnnotation(selected.id, { fill: e.target.checked } as Partial<Annotation>, null);
                 }
               }}
             />
@@ -805,7 +915,7 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
                 size="sm"
                 disabled={selected.text === selected.original}
                 onClick={() =>
-                  updateAnnotation(selected.id, { text: selected.original } as Partial<Annotation>)
+                  updateAnnotation(selected.id, { text: selected.original } as Partial<Annotation>, null)
                 }
               >
                 Restore original
