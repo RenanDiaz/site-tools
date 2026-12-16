@@ -1,6 +1,7 @@
 import type { FC } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
+import type { PDFPageProxy, RenderTask } from "pdfjs-dist";
 import {
   Button,
   ButtonGroup,
@@ -24,6 +25,17 @@ import type { TextRun } from "./pdfTextRuns";
 // The page is rendered to this CSS width (points are scaled to fit). Stored
 // annotation coordinates remain in page-space points regardless of this value.
 const DISPLAY_WIDTH = 680;
+
+// Zoom is a multiplier on the fit-to-DISPLAY_WIDTH scale. The page is
+// re-rendered at each level so zoomed-in text stays sharp.
+const ZOOM_LEVELS = [0.5, 0.75, 1, 1.25, 1.5, 2, 3, 4];
+const MIN_ZOOM = ZOOM_LEVELS[0];
+const MAX_ZOOM = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
+// Wait for zoom changes to settle (e.g. a burst of Ctrl+wheel events) before
+// paying for a full re-render; the stretched bitmap stands in meanwhile.
+const RERENDER_DELAY_MS = 120;
+
+const clampZoom = (z: number) => Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
 
 type Tool =
   | "select"
@@ -80,7 +92,21 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
   const [fill, setFill] = useState<boolean>(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  const [scale, setScale] = useState<number>(1); // CSS px per PDF point
+  // The loaded page and its size in points; `baseScale` fits it to DISPLAY_WIDTH.
+  const [page, setPage] = useState<PDFPageProxy | null>(null);
+  const [pageSize, setPageSize] = useState<{ w: number; h: number } | null>(null);
+  const [baseScale, setBaseScale] = useState<number>(1);
+  const [zoom, setZoom] = useState<number>(1);
+  // CSS px per PDF point. Layout uses this immediately on zoom; the canvas
+  // bitmap catches up after the debounced re-render.
+  const scale = baseScale * zoom;
+  // Canvas pixels per PDF point of the bitmap currently on screen — used for
+  // colour sampling, which reads canvas pixels, while a re-render is pending.
+  const renderedScaleRef = useRef<number>(1);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  // Content point to keep under the cursor across a zoom change.
+  const zoomAnchorRef = useRef<{ cx: number; cy: number; ratio: number } | null>(null);
+
   const [isRendering, setIsRendering] = useState<boolean>(false);
   const [renderError, setRenderError] = useState<string>("");
 
@@ -106,10 +132,11 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
       setAnnotations(initialAnnotations);
       setSelectedId(null);
       setTool("select");
+      setZoom(1);
     }
   }, [isOpen, initialAnnotations]);
 
-  // Render the page to the background canvas whenever the modal opens.
+  // Load the page (and its existing text) whenever the modal opens.
   useEffect(() => {
     if (!isOpen) return;
     let cancelled = false;
@@ -119,37 +146,25 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
       setIsRendering(true);
       setRenderError("");
       setTextRuns([]);
+      setPage(null);
       try {
         const pdf = await task.promise;
-        const page = await pdf.getPage(pageIndex + 1);
-        const base = page.getViewport({ scale: 1 });
-        const displayScale = DISPLAY_WIDTH / base.width;
-        const viewport = page.getViewport({ scale: displayScale });
-
+        const loaded = await pdf.getPage(pageIndex + 1);
         if (cancelled) return;
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        canvas.width = Math.ceil(viewport.width);
-        canvas.height = Math.ceil(viewport.height);
-        const ctx = canvas.getContext("2d");
-        if (!ctx) throw new Error("Could not create canvas context");
+        const base = loaded.getViewport({ scale: 1 });
+        setPageSize({ w: base.width, h: base.height });
+        setBaseScale(DISPLAY_WIDTH / base.width);
+        setPage(loaded);
 
-        await page.render({ canvas, canvasContext: ctx, viewport }).promise;
-        if (cancelled) return;
-        setScale(displayScale);
-
-        // Text runs are extracted after the render so the canvas is available
-        // for background sampling as soon as a run is clicked.
-        const runs = await extractTextRuns(page);
+        const runs = await extractTextRuns(loaded);
         if (!cancelled) setTextRuns(runs);
       } catch (err) {
         if (!cancelled) {
+          setIsRendering(false);
           setRenderError(
-            err instanceof Error ? `Failed to render page: ${err.message}` : "Failed to render page."
+            err instanceof Error ? `Failed to load page: ${err.message}` : "Failed to load page."
           );
         }
-      } finally {
-        if (!cancelled) setIsRendering(false);
       }
     })();
 
@@ -158,6 +173,162 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
       task.destroy();
     };
   }, [isOpen, pageBytes, pageIndex]);
+
+  // Render the page at the current scale. Renders go to an offscreen canvas
+  // and are copied over in one step, so the visible page never flashes blank.
+  useEffect(() => {
+    if (!page) return;
+    let cancelled = false;
+    let renderTask: RenderTask | null = null;
+
+    const timer = window.setTimeout(
+      async () => {
+        try {
+          const viewport = page.getViewport({ scale });
+          const offscreen = document.createElement("canvas");
+          offscreen.width = Math.ceil(viewport.width);
+          offscreen.height = Math.ceil(viewport.height);
+          const offCtx = offscreen.getContext("2d");
+          if (!offCtx) throw new Error("Could not create canvas context");
+
+          renderTask = page.render({ canvas: offscreen, canvasContext: offCtx, viewport });
+          await renderTask.promise;
+          if (cancelled) return;
+
+          const canvas = canvasRef.current;
+          const ctx = canvas?.getContext("2d");
+          if (!canvas || !ctx) return;
+          canvas.width = offscreen.width;
+          canvas.height = offscreen.height;
+          ctx.drawImage(offscreen, 0, 0);
+          renderedScaleRef.current = scale;
+          setIsRendering(false);
+        } catch (err) {
+          // A cancelled render is expected whenever zoom changes mid-render.
+          if (cancelled || (err instanceof Error && err.name === "RenderingCancelledException")) {
+            return;
+          }
+          setIsRendering(false);
+          setRenderError(
+            err instanceof Error ? `Failed to render page: ${err.message}` : "Failed to render page."
+          );
+        }
+      },
+      isRendering ? 0 : RERENDER_DELAY_MS
+    );
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+      renderTask?.cancel();
+    };
+    // isRendering is read only to skip the debounce on the first render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, scale]);
+
+  // Change zoom, optionally keeping the point under (cx, cy) — coordinates
+  // relative to the scroll viewport — fixed on screen.
+  const applyZoom = useCallback(
+    (next: number, anchor?: { cx: number; cy: number }) => {
+      setZoom((prev) => {
+        const z = clampZoom(next);
+        if (z === prev) return prev;
+        const vp = viewportRef.current;
+        const cx = anchor?.cx ?? (vp ? vp.clientWidth / 2 : 0);
+        const cy = anchor?.cy ?? (vp ? vp.clientHeight / 2 : 0);
+        zoomAnchorRef.current = { cx, cy, ratio: z / prev };
+        return z;
+      });
+    },
+    []
+  );
+
+  const zoomStep = useCallback(
+    (dir: 1 | -1) => {
+      setZoom((prev) => {
+        const next =
+          dir > 0
+            ? ZOOM_LEVELS.find((l) => l > prev + 1e-6) ?? MAX_ZOOM
+            : [...ZOOM_LEVELS].reverse().find((l) => l < prev - 1e-6) ?? MIN_ZOOM;
+        const vp = viewportRef.current;
+        if (next !== prev && vp) {
+          zoomAnchorRef.current = {
+            cx: vp.clientWidth / 2,
+            cy: vp.clientHeight / 2,
+            ratio: next / prev,
+          };
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  // After layout grows/shrinks with the new scale, scroll so the anchor point
+  // stays where it was.
+  useLayoutEffect(() => {
+    const anchor = zoomAnchorRef.current;
+    const vp = viewportRef.current;
+    if (!anchor || !vp) return;
+    zoomAnchorRef.current = null;
+    vp.scrollLeft = (vp.scrollLeft + anchor.cx) * anchor.ratio - anchor.cx;
+    vp.scrollTop = (vp.scrollTop + anchor.cy) * anchor.ratio - anchor.cy;
+  }, [zoom]);
+
+  // Ctrl/Cmd + wheel (and trackpad pinch, which browsers report the same way)
+  // zooms around the cursor. Registered natively: React wheel listeners are
+  // passive and cannot stop the browser's own page zoom.
+  useEffect(() => {
+    if (!isOpen) return;
+    // The modal body mounts in a portal after open; wait a frame for the ref.
+    let vp: HTMLDivElement | null = null;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || !vp) return;
+      e.preventDefault();
+      const r = vp.getBoundingClientRect();
+      const factor = Math.exp(-e.deltaY * 0.0025);
+      setZoom((prev) => {
+        const z = clampZoom(prev * factor);
+        if (z !== prev) {
+          zoomAnchorRef.current = { cx: e.clientX - r.left, cy: e.clientY - r.top, ratio: z / prev };
+        }
+        return z;
+      });
+    };
+    const raf = requestAnimationFrame(() => {
+      vp = viewportRef.current;
+      vp?.addEventListener("wheel", onWheel, { passive: false });
+    });
+    return () => {
+      cancelAnimationFrame(raf);
+      vp?.removeEventListener("wheel", onWheel);
+    };
+  }, [isOpen]);
+
+  // Keyboard: Ctrl/Cmd + "+" / "-" / "0" while the annotator is open, unless
+  // the user is typing in a field.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+        return;
+      }
+      if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        zoomStep(1);
+      } else if (e.key === "-") {
+        e.preventDefault();
+        zoomStep(-1);
+      } else if (e.key === "0") {
+        e.preventDefault();
+        applyZoom(1);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [isOpen, zoomStep, applyZoom]);
 
   // Convert a pointer event to page-space points.
   const toPoint = useCallback(
@@ -182,7 +353,7 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
     (run: TextRun) => {
       const canvas = canvasRef.current;
       const { bg, fg } = canvas
-        ? sampleRunColors(canvas, run, scale)
+        ? sampleRunColors(canvas, run, renderedScaleRef.current)
         : { bg: "#ffffff", fg: "#000000" };
       const id = crypto.randomUUID();
       setAnnotations((prev) => [
@@ -207,7 +378,7 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
       setSelectedId(id);
       setTool("select");
     },
-    [scale]
+    []
   );
 
   const deleteSelected = useCallback(() => {
@@ -507,6 +678,32 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
           >
             Delete selected
           </Button>
+          <ButtonGroup size="sm" className="ms-auto" aria-label="Zoom">
+            <Button
+              color="outline-secondary"
+              onClick={() => zoomStep(-1)}
+              disabled={zoom <= MIN_ZOOM}
+              title="Zoom out (Ctrl −)"
+            >
+              −
+            </Button>
+            <Button
+              color="outline-secondary"
+              onClick={() => applyZoom(1)}
+              title="Reset zoom (Ctrl 0). Ctrl + scroll zooms around the cursor."
+              style={{ minWidth: "64px" }}
+            >
+              {Math.round(zoom * 100)}%
+            </Button>
+            <Button
+              color="outline-secondary"
+              onClick={() => zoomStep(1)}
+              disabled={zoom >= MAX_ZOOM}
+              title="Zoom in (Ctrl +)"
+            >
+              +
+            </Button>
+          </ButtonGroup>
         </div>
 
         {selected && selected.type === "text" && (
@@ -626,7 +823,19 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
 
         {renderError && <p className="text-danger">{renderError}</p>}
 
-        <div className="d-flex justify-content-center">
+        {/* Scroll viewport: a zoomed page scrolls here instead of stretching the
+            modal. `margin: 0 auto` (not flex centering) keeps the left edge
+            reachable when the page is wider than the viewport. */}
+        <div
+          ref={viewportRef}
+          style={{
+            overflow: "auto",
+            maxHeight: "70vh",
+            padding: "8px",
+            background: zoom > 1 ? "var(--bs-tertiary-bg)" : undefined,
+            borderRadius: "4px",
+          }}
+        >
           <div
             ref={surfaceRef}
             onPointerDown={handleSurfacePointerDown}
@@ -644,9 +853,20 @@ export const PDFAnnotator: FC<PDFAnnotatorProps> = ({
               cursor,
               touchAction: "none",
               boxShadow: "0 0 8px rgba(0,0,0,0.4)",
+              width: "fit-content",
+              margin: "0 auto",
             }}
           >
-            <canvas ref={canvasRef} style={{ display: "block" }} />
+            <canvas
+              ref={canvasRef}
+              style={{
+                display: "block",
+                // Sized from the live scale so layout (and pointer mapping)
+                // follows zoom instantly, before the sharper bitmap arrives.
+                width: pageSize ? pageSize.w * scale : undefined,
+                height: pageSize ? pageSize.h * scale : undefined,
+              }}
+            />
             {isRendering && (
               <div
                 className="d-flex align-items-center justify-content-center gap-2"
